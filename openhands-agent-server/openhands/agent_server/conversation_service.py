@@ -83,6 +83,10 @@ from openhands.agent_server.telemetry import (
     get_telemetry_sink,
 )
 from openhands.agent_server.telemetry.sanitizer import model_family, safe_token
+from openhands.agent_server.user_prompt_queue import (
+    UserPromptQueue,
+    user_prompt_queue_enabled,
+)
 from openhands.agent_server.utils import safe_rmtree, utc_now
 from openhands.sdk import LLM, Event, Message, TextContent
 from openhands.sdk.agent import ACPAgent
@@ -640,6 +644,9 @@ class ConversationService:
         default_factory=list, init=False
     )
     _lease_renewal_task: asyncio.Task | None = field(default=None, init=False)
+    _queue_recoveries_waiting_for_lease: set[UUID] = field(
+        default_factory=set, init=False
+    )
     _eviction_task: asyncio.Task | None = field(default=None, init=False)
     # Set by get_instance(), once the projects store has its config: catch up
     # on coordinator updates a restart left undelivered.
@@ -2517,19 +2524,27 @@ class ConversationService:
         # conversation. RUNNING records may contain an interrupted tool call;
         # EventService.start() marks those records as ERROR and appends the
         # corresponding recovery event. A live lease still prevents takeover.
-        running_ids = [
+        recover_ids = {
             conversation_id
             for conversation_id, record in self._conversation_records.items()
             if record.execution_status == ConversationExecutionStatus.RUNNING
-        ]
-        for conversation_id in running_ids:
+        }
+        queued_ids = (
+            await asyncio.to_thread(self._conversations_with_queued_prompts)
+            if user_prompt_queue_enabled()
+            else set()
+        )
+        self._queue_recoveries_waiting_for_lease.clear()
+        for conversation_id in recover_ids | queued_ids:
             try:
-                await self._get_or_load_event_service(conversation_id)
+                service = await self._get_or_load_event_service(conversation_id)
+                if service is None and conversation_id in queued_ids:
+                    self._queue_recoveries_waiting_for_lease.add(conversation_id)
             except Exception:
                 # One broken conversation must not prevent the server from
                 # starting or make every healthy conversation unavailable.
                 logger.exception(
-                    "error_recovering_running_conversation:%s",
+                    "error_recovering_conversation:%s",
                     conversation_id,
                     stack_info=True,
                 )
@@ -2543,6 +2558,18 @@ class ConversationService:
             self.projects.catch_up()
 
         return self
+
+    def _conversations_with_queued_prompts(self) -> set[UUID]:
+        queued = set()
+        for conversation_id in self._conversation_records:
+            try:
+                if UserPromptQueue.load(
+                    self.conversations_dir / conversation_id.hex
+                ).prompts:
+                    queued.add(conversation_id)
+            except (ValueError, OSError):
+                logger.exception("error_reading_user_prompt_queue:%s", conversation_id)
+        return queued
 
     async def _renew_all_leases_loop(self) -> None:
         """Single background task that renews leases for all active conversations.
@@ -2560,8 +2587,23 @@ class ConversationService:
                     return
                 for event_service in list(event_services.values()):
                     await asyncio.to_thread(event_service.renew_lease)
+                await self._retry_queued_conversation_recovery()
         except asyncio.CancelledError:
             raise
+
+    async def _retry_queued_conversation_recovery(self) -> None:
+        for conversation_id in tuple(self._queue_recoveries_waiting_for_lease):
+            try:
+                if (
+                    conversation_id in self._conversation_records
+                    and await self._get_or_load_event_service(conversation_id) is None
+                ):
+                    continue
+            except Exception:
+                logger.exception(
+                    "error_retrying_queued_conversation:%s", conversation_id
+                )
+            self._queue_recoveries_waiting_for_lease.discard(conversation_id)
 
     async def _evict_idle_conversations_loop(self) -> None:
         """Periodically evict conversations idle beyond the TTL."""
@@ -2838,6 +2880,7 @@ class ConversationService:
             stored=event_service.stored,
             execution_status=state.execution_status,
         )
+        event_service.restore_user_prompt_queue()
         return event_service
 
     async def _maybe_subscribe_telemetry(

@@ -2485,7 +2485,13 @@ class LocalConversation(BaseConversation):
         return new_agent
 
     @observe(name="conversation.send_message")
-    def send_message(self, message: str | Message, sender: str | None = None) -> None:
+    def send_message(
+        self,
+        message: str | Message,
+        sender: str | None = None,
+        *,
+        event_id: EventID | None = None,
+    ) -> None:
         """Send a message to the agent.
 
         Args:
@@ -2495,6 +2501,7 @@ class LocalConversation(BaseConversation):
                    message origin in multi-agent scenarios. For example, when
                    one agent delegates to another, the sender can be set to
                    identify which agent is sending the message.
+            event_id: Optional preallocated event ID for idempotent delivery.
         """
         # ACPAgent startup can take much longer than a normal send_message()
         # round-trip because it launches and initializes a subprocess-backed
@@ -2510,6 +2517,8 @@ class LocalConversation(BaseConversation):
             "Only user messages are allowed to be sent to the agent."
         )
         with self._state:
+            if event_id is not None and event_id in self._state.events:
+                return
             if self._state.execution_status in (
                 ConversationExecutionStatus.FINISHED,
                 ConversationExecutionStatus.STUCK,
@@ -2548,6 +2557,8 @@ class LocalConversation(BaseConversation):
                 extended_content=extended_content,
                 sender=sender,
             )
+            if event_id is not None:
+                user_msg_event = user_msg_event.model_copy(update={"id": event_id})
             self._on_event(user_msg_event)
 
     def react(
