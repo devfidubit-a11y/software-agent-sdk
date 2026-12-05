@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, field_validator
 
+from openhands.agent_server.user_prompt_queue import PendingUserPrompt, PromptQueueEdit
 from openhands.sdk.agent.acp_models import ACPEffortOption, ACPModelInfo
 from openhands.sdk.agent.base import AgentBase
 from openhands.sdk.conversation.conversation_stats import ConversationStats
@@ -377,6 +378,8 @@ class _ConversationInfoBase(BaseModel):
 class ConversationInfo(_ConversationInfoBase):
     """Information about a conversation running locally without a Runtime sandbox."""
 
+    pending_user_prompts: list[PendingUserPrompt] | None = None
+
     agent: AgentBase = Field(
         ...,
         description="The agent running in the conversation.",
@@ -612,6 +615,8 @@ class SetSecurityAnalyzerRequest(BaseModel):
 
 class UpdateConversationRequest(BaseModel):
     """Payload to update conversation metadata."""
+
+    prompt_queue_edit: PromptQueueEdit | None = None
 
     title: str | None = Field(
         default=None,

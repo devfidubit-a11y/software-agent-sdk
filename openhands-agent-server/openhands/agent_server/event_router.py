@@ -25,7 +25,7 @@ from openhands.agent_server.dependencies import (
     get_settings_store,
 )
 from openhands.agent_server.errors import GatewayTimeout, error_responses
-from openhands.agent_server.event_service import EventService
+from openhands.agent_server.event_service import EventService, should_queue_user_prompt
 from openhands.agent_server.exceptions import ServiceInactive
 from openhands.agent_server.experimental_features import (
     host_experimental_features,
@@ -318,6 +318,9 @@ async def send_message(
     # The inner gateway route holds the lock for its whole turn; refuse before
     # waiting on it so a direct event fails fast instead of queuing behind it.
     _refuse_during_gateway_run(event_service)
+    if request.run and sender is None and should_queue_user_prompt(message):
+        event_service.enqueue_user_prompt(message)
+        return Success()
     async with event_service._gateway_run_lock:
         _refuse_during_gateway_run(event_service)
         await event_service.send_message(message, request.run, sender=sender)

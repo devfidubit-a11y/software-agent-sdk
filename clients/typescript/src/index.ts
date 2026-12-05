@@ -289,6 +289,8 @@ export type {
   CreateConversationRequest,
   CreateACPConversationRequest,
   UpdateConversationRequest,
+  PendingUserPrompt,
+  PromptQueueEdit,
   UpdateSecretsRequest,
   StaticSecret,
   LookupSecret,

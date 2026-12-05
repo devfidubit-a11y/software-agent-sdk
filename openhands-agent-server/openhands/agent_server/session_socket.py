@@ -22,6 +22,7 @@ from openhands.agent_server import sockets
 from openhands.agent_server.config import Config
 from openhands.agent_server.conversation_service import ConversationService
 from openhands.agent_server.dependencies import get_config, get_conversation_service
+from openhands.agent_server.event_service import should_queue_user_prompt
 from openhands.agent_server.exceptions import CredentialBindingActivationRequired
 from openhands.agent_server.pub_sub import MaxSubscribersError, Subscriber
 from openhands.agent_server.session_protocol import (
@@ -529,6 +530,9 @@ async def _deliver(event_service, message: Message) -> None:
     holds; the reader may be cancelled meanwhile (the socket closed), but the
     person sent this message, so it is kept and saved when the lock frees.
     """
+    if should_queue_user_prompt(message):
+        event_service.enqueue_user_prompt(message)
+        return
     send = asyncio.ensure_future(event_service.send_message(message, True))
     _pending_sends.add(send)
     send.add_done_callback(_log_orphaned_send)

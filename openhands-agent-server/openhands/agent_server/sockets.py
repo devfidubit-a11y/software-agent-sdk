@@ -38,6 +38,7 @@ from openhands.agent_server.dependencies import (
     get_server_bash_event_service,
 )
 from openhands.agent_server.event_router import normalize_datetime_to_server_timezone
+from openhands.agent_server.event_service import should_queue_user_prompt
 from openhands.agent_server.exceptions import CredentialBindingActivationRequired
 from openhands.agent_server.models import (
     BashError,
@@ -319,7 +320,10 @@ async def events_socket(
                     continue
                 logger.info(f"Received message: {conversation_id}")
                 message = Message.model_validate(data)
-                await event_service.send_message(message, True)
+                if should_queue_user_prompt(message):
+                    event_service.enqueue_user_prompt(message)
+                else:
+                    await event_service.send_message(message, True)
             except WebSocketDisconnect:
                 logger.info("Event websocket disconnected")
                 return

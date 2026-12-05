@@ -42,6 +42,12 @@ from openhands.agent_server.models import (
     StoredConversation,
 )
 from openhands.agent_server.pub_sub import Subscriber
+from openhands.agent_server.session_socket import _deliver
+from openhands.agent_server.user_prompt_queue import (
+    USER_PROMPT_QUEUE_FILE,
+    PromptQueueEdit,
+    UserPromptQueue,
+)
 from openhands.sdk import LLM, Agent, AgentBase, Conversation, Message
 from openhands.sdk.agent import ACPAgent
 from openhands.sdk.context import AgentContext
@@ -135,6 +141,89 @@ def event_service(sample_stored_conversation, sample_agent):
         conversations_dir=Path("test_conversation_dir"),
     )
     return service
+
+
+@pytest.mark.asyncio
+async def test_user_prompt_queue_runs_each_message_after_the_previous_turn(
+    event_service, monkeypatch, tmp_path
+):
+    first_finished = asyncio.Event()
+    second_finished = asyncio.Event()
+    second_started = asyncio.Event()
+    third_started = asyncio.Event()
+    messages = []
+
+    async def submit(message, **kwargs):
+        messages.append(message.content[0].text)
+        if len(messages) == 1:
+            second_started.set()
+            event_service._run_task = asyncio.create_task(second_finished.wait())
+        else:
+            third_started.set()
+
+    event_service._conversation = MagicMock()
+    event_service.conversations_dir = tmp_path
+    event_service.conversation_dir.mkdir()
+    event_service._queued_prompt_delivery = MagicMock(return_value=(False, False))
+    event_service._get_execution_status = AsyncMock(
+        return_value=ConversationExecutionStatus.FINISHED
+    )
+    monkeypatch.setattr(event_service, "send_message", submit)
+    event_service._run_task = asyncio.create_task(first_finished.wait())
+
+    event_service.enqueue_user_prompt(
+        Message(role="user", content=[TextContent(text="second")])
+    )
+    event_service.enqueue_user_prompt(
+        Message(role="user", content=[TextContent(text="third")])
+    )
+    await asyncio.sleep(0)
+    assert messages == []
+
+    first_finished.set()
+    await asyncio.wait_for(second_started.wait(), timeout=1)
+    assert messages == ["second"]
+
+    second_finished.set()
+    await asyncio.wait_for(third_started.wait(), timeout=1)
+    await event_service._user_prompt_worker
+    assert messages == ["second", "third"]
+
+
+@pytest.mark.asyncio
+async def test_waiting_prompts_can_be_reordered_and_removed_without_touching_the_run(
+    event_service, monkeypatch, tmp_path
+):
+    active = asyncio.Event()
+    sent = []
+    event_service._conversation = MagicMock()
+    event_service.conversations_dir = tmp_path
+    event_service.conversation_dir.mkdir()
+    event_service._queued_prompt_delivery = MagicMock(return_value=(False, False))
+    event_service._get_execution_status = AsyncMock(
+        return_value=ConversationExecutionStatus.FINISHED
+    )
+
+    async def submit(message, **kwargs):
+        sent.append(message.content[0].text)
+
+    monkeypatch.setattr(event_service, "send_message", submit)
+    event_service._run_task = asyncio.create_task(active.wait())
+    for text in ("a", "b", "c"):
+        event_service.enqueue_user_prompt(
+            Message(role="user", content=[TextContent(text=text)])
+        )
+    a, b, c = event_service.pending_user_prompts()
+    event_service.edit_user_prompt_queue(PromptQueueEdit(id=c.id, action="earlier"))
+    event_service.edit_user_prompt_queue(PromptQueueEdit(id=a.id, action="remove"))
+
+    assert event_service.pending_user_prompts() == [c, b]
+    assert UserPromptQueue.load(event_service.conversation_dir).pending() == [c, b]
+    assert not sent
+
+    active.set()
+    await asyncio.wait_for(event_service._user_prompt_worker, timeout=2)
+    assert sent == ["c", "b"]
 
 
 @pytest.mark.asyncio
@@ -3707,6 +3796,195 @@ async def real_conversation_service(tmp_path):
     service = ConversationService(conversations_dir=persist)
     async with service:
         yield service
+
+
+@pytest.mark.parametrize("finished_before_restart", [False, True])
+@pytest.mark.timeout(20)
+async def test_queue_restores_after_restart_without_duplicate_messages(
+    tmp_path, monkeypatch, finished_before_restart
+):
+    monkeypatch.setenv("OH_USER_PROMPT_QUEUE", "true")
+    persistence = tmp_path / "conversations"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    request_texts = ("first prompt", "same prompt", "same prompt")
+    response_texts = ("first reply", "second reply", "third reply")
+
+    async with ConversationService(conversations_dir=persistence) as previous:
+        info = await start_conversation_with_test_llm(
+            previous,
+            parent_llm=SlowTestLLM.from_messages([text_message(response_texts[0])]),
+            workspace_dir=str(workspace),
+            usage_id="durable-prompt-queue",
+            initial_text=None,
+        )
+        conversation = await previous.get_event_service(info.id)
+        assert conversation is not None
+        # Stop only the queue worker to leave a deterministic journal at the
+        # boundary between appending the message and acknowledging its turn.
+        monkeypatch.setattr(conversation, "_start_user_prompt_worker", lambda **_: None)
+        for prompt in request_texts:
+            await _deliver(
+                conversation, Message(role="user", content=[TextContent(text=prompt)])
+            )
+        first = conversation._user_prompt_queue.prompts[0]
+        await conversation.send_message(
+            first.message, run=finished_before_restart, event_id=first.event_id
+        )
+        if finished_before_restart:
+            await conversation.wait_for_run_completion(timeout=5)
+        journal_path = conversation.conversation_dir / USER_PROMPT_QUEUE_FILE
+        assert journal_path.stat().st_mode & 0o777 == 0o600
+
+    original_restore = EventService.restore_user_prompt_queue
+
+    def use_scripted_llm(service: EventService) -> None:
+        outstanding = response_texts[1:] if finished_before_restart else response_texts
+        service.get_conversation().switch_llm(
+            SlowTestLLM.from_messages([text_message(reply) for reply in outstanding])
+        )
+        original_restore(service)
+
+    monkeypatch.setattr(EventService, "restore_user_prompt_queue", use_scripted_llm)
+    async with ConversationService(conversations_dir=persistence) as restarted:
+        # No request or socket has reopened this conversation.
+        assert restarted._event_services is not None
+        restored = restarted._event_services[info.id]
+        worker = restored._user_prompt_worker
+        assert worker is not None
+        await worker
+
+        state = await restored.get_state()
+        messages = [
+            (event.source, part.text)
+            for event in state.events
+            if isinstance(event, MessageEvent)
+            for part in event.llm_message.content
+            if isinstance(part, TextContent)
+        ]
+        assert messages == [
+            entry
+            for prompt, reply in zip(request_texts, response_texts, strict=True)
+            for entry in (("user", prompt), ("agent", reply))
+        ]
+        assert sum(event.id == first.event_id for event in state.events) == 1
+        assert json.loads(journal_path.read_bytes())["prompts"] == []
+
+
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize(
+    ("paused_by_user", "first_prompt_queued"),
+    [(False, False), (False, True), (True, True)],
+)
+async def test_restart_resumes_interruption_but_respects_manual_pause(
+    tmp_path, monkeypatch, paused_by_user, first_prompt_queued
+):
+    monkeypatch.setenv("OH_USER_PROMPT_QUEUE", "true")
+    persistence = tmp_path / "conversations"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    async with ConversationService(conversations_dir=persistence) as previous:
+        info = await start_conversation_with_test_llm(
+            previous,
+            parent_llm=SlowTestLLM.from_messages(
+                [text_message("unused")], latency_s=8.0
+            ),
+            workspace_dir=str(workspace),
+            usage_id="restart-while-running",
+            initial_text=None if first_prompt_queued else "active",
+        )
+        service = await previous.get_event_service(info.id)
+        assert service is not None
+        if not first_prompt_queued:
+            await service.run()
+        for prompt in ("active", "waiting") if first_prompt_queued else ("waiting",):
+            await _deliver(
+                service, Message(role="user", content=[TextContent(text=prompt)])
+            )
+        while service.get_conversation().state.execution_status != (
+            ConversationExecutionStatus.RUNNING
+        ):
+            await asyncio.sleep(0.02)
+        if paused_by_user:
+            await service.interrupt()
+
+    journal = UserPromptQueue.load(persistence / info.id.hex)
+    assert journal.resume_interrupted_turn is not paused_by_user
+    original_restore = EventService.restore_user_prompt_queue
+
+    def use_scripted_llm(service: EventService) -> None:
+        service.get_conversation().switch_llm(
+            SlowTestLLM.from_messages(
+                [text_message("active done"), text_message("waiting done")]
+            )
+        )
+        original_restore(service)
+
+    monkeypatch.setattr(EventService, "restore_user_prompt_queue", use_scripted_llm)
+    async with ConversationService(conversations_dir=persistence) as restarted:
+        assert restarted._event_services is not None
+        restored = restarted._event_services[info.id]
+        worker = restored._user_prompt_worker
+        assert worker is not None
+        await worker
+        if paused_by_user:
+            assert restored.get_conversation().state.execution_status == (
+                ConversationExecutionStatus.PAUSED
+            )
+            assert (
+                UserPromptQueue.load(persistence / info.id.hex).prompts
+                == journal.prompts
+            )
+        else:
+            assert not UserPromptQueue.load(persistence / info.id.hex).prompts
+            assert await restored.get_agent_final_response() == "waiting done"
+
+
+@pytest.mark.timeout(20)
+async def test_canvas_socket_prompts_produce_separate_agent_turns(
+    real_conversation_service, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("OH_USER_PROMPT_QUEUE", "true")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    info = await start_conversation_with_test_llm(
+        real_conversation_service,
+        parent_llm=SlowTestLLM.from_messages(
+            [text_message("one"), text_message("two"), text_message("three")],
+            latency_s=0.2,
+        ),
+        workspace_dir=str(workspace),
+        usage_id="canvas-queue",
+        initial_text=None,
+    )
+    service = await real_conversation_service.get_event_service(info.id)
+    assert service is not None
+    for prompt in ("first", "second", "third"):
+        await _deliver(
+            service, Message(role="user", content=[TextContent(text=prompt)])
+        )
+
+    worker = service._user_prompt_worker
+    assert worker is not None
+    await worker
+    await service.wait_for_run_completion(timeout=10)
+
+    state = await service.get_state()
+    messages = [
+        (event.source, part.text)
+        for event in state.events
+        if isinstance(event, MessageEvent)
+        for part in event.llm_message.content
+        if isinstance(part, TextContent)
+    ]
+    assert messages == [
+        ("user", "first"),
+        ("agent", "one"),
+        ("user", "second"),
+        ("agent", "two"),
+        ("user", "third"),
+        ("agent", "three"),
+    ]
 
 
 class _WedgedSubscriber:
