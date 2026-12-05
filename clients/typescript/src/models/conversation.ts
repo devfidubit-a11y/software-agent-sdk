@@ -40,6 +40,8 @@ export interface ConversationRuntimeInfo {
 
 export interface ConversationInfo {
   id: ConversationID;
+  /** Ordered prompts still awaiting delivery. Null or absent when disabled. */
+  pending_user_prompts?: PendingUserPrompt[] | null;
   /** Availability of the execution runtime backing this catalog entry. */
   runtime_info?: ConversationRuntimeInfo | null;
   /**
@@ -143,11 +145,23 @@ export interface CreateACPConversationRequest {
   user_id?: string | null;
 }
 
+export interface PendingUserPrompt {
+  id: string;
+  text: string;
+}
+
+export interface PromptQueueEdit {
+  id: string;
+  action: 'earlier' | 'later' | 'remove';
+}
+
 export interface UpdateConversationRequest {
   title?: string;
   tags?: Record<string, string>;
   /** New positive USD limit; omit to keep it, null to remove the limit. */
   max_budget_per_run?: number | null;
+  /** Edit a waiting prompt. Send on its own, without a metadata update. */
+  prompt_queue_edit?: PromptQueueEdit;
 }
 
 export interface StaticSecret {

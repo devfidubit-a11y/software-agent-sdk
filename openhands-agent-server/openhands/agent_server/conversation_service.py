@@ -84,6 +84,7 @@ from openhands.agent_server.telemetry import (
 )
 from openhands.agent_server.telemetry.sanitizer import model_family, safe_token
 from openhands.agent_server.user_prompt_queue import (
+    PendingUserPrompt,
     UserPromptQueue,
     user_prompt_queue_enabled,
 )
@@ -1269,6 +1270,25 @@ class ConversationService:
             )
         item = await self._catalog_item(conversation_id, record)
         return item if isinstance(item, ConversationInfo) else None
+
+    async def pending_user_prompts(
+        self, conversation_id: UUID
+    ) -> list[PendingUserPrompt]:
+        if self._event_services is None:
+            raise ServiceInactive()
+        live = self._event_services.get(conversation_id)
+        if live is not None and live.is_open():
+            return live.pending_user_prompts()
+        persisted = await self.get_persisted_event_service(conversation_id)
+        if persisted is None:
+            return []
+        queue = await asyncio.to_thread(
+            UserPromptQueue.load, persisted.conversation_dir
+        )
+        if not queue.prompts:
+            return []
+        head = queue.prompts[0].event_id
+        return queue.pending(head if await persisted.get_event(head) else None)
 
     async def _catalog_item(
         self,

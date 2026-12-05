@@ -45,6 +45,7 @@ from openhands.agent_server.pub_sub import Subscriber
 from openhands.agent_server.session_socket import _deliver
 from openhands.agent_server.user_prompt_queue import (
     USER_PROMPT_QUEUE_FILE,
+    PromptQueueEdit,
     UserPromptQueue,
 )
 from openhands.sdk import LLM, Agent, AgentBase, Conversation, Message
@@ -187,6 +188,42 @@ async def test_user_prompt_queue_runs_each_message_after_the_previous_turn(
     await asyncio.wait_for(third_started.wait(), timeout=1)
     await event_service._user_prompt_worker
     assert messages == ["second", "third"]
+
+
+@pytest.mark.asyncio
+async def test_waiting_prompts_can_be_reordered_and_removed_without_touching_the_run(
+    event_service, monkeypatch, tmp_path
+):
+    active = asyncio.Event()
+    sent = []
+    event_service._conversation = MagicMock()
+    event_service.conversations_dir = tmp_path
+    event_service.conversation_dir.mkdir()
+    event_service._queued_prompt_delivery = MagicMock(return_value=(False, False))
+    event_service._get_execution_status = AsyncMock(
+        return_value=ConversationExecutionStatus.FINISHED
+    )
+
+    async def submit(message, **kwargs):
+        sent.append(message.content[0].text)
+
+    monkeypatch.setattr(event_service, "send_message", submit)
+    event_service._run_task = asyncio.create_task(active.wait())
+    for text in ("a", "b", "c"):
+        event_service.enqueue_user_prompt(
+            Message(role="user", content=[TextContent(text=text)])
+        )
+    a, b, c = event_service.pending_user_prompts()
+    event_service.edit_user_prompt_queue(PromptQueueEdit(id=c.id, action="earlier"))
+    event_service.edit_user_prompt_queue(PromptQueueEdit(id=a.id, action="remove"))
+
+    assert event_service.pending_user_prompts() == [c, b]
+    assert UserPromptQueue.load(event_service.conversation_dir).pending() == [c, b]
+    assert not sent
+
+    active.set()
+    await asyncio.wait_for(event_service._user_prompt_worker, timeout=2)
+    assert sent == ["c", "b"]
 
 
 @pytest.mark.asyncio
