@@ -39,6 +39,12 @@ from openhands.agent_server.models import (
 from openhands.agent_server.pub_sub import PubSub, Subscriber
 from openhands.agent_server.server_details_router import update_last_execution_time
 from openhands.agent_server.title_executor import TitleExecutor
+from openhands.agent_server.user_prompt_queue import (
+    USER_PROMPT_QUEUE_FILE,
+    QueuedUserPrompt,
+    UserPromptQueue,
+    user_prompt_queue_enabled,
+)
 from openhands.agent_server.utils import utc_now
 from openhands.sdk import LLM, AgentBase, Event, Message, TextContent, get_logger
 from openhands.sdk.agent import ACPAgent
@@ -109,6 +115,7 @@ from openhands.sdk.event.conversation_state import (
 )
 from openhands.sdk.event.error_classification import ErrorClassification, FailureKind
 from openhands.sdk.event.llm_completion_log import LLMCompletionLogEvent
+from openhands.sdk.event.types import ROOT_PARENT_ID, EventID
 from openhands.sdk.git.exceptions import GitCommandError, GitRepositoryError
 from openhands.sdk.git.utils import run_git_command, validate_git_repository
 from openhands.sdk.io import LocalFileStore
@@ -133,12 +140,17 @@ INITIAL_STATE_PUSH_TIMEOUT_SECONDS = 0.5
 # join the agent once they are ready.
 MCP_STARTUP_BUDGET_SECONDS = 1.0
 _TITLE_CLOSE_GRACE_SECONDS = 1.0
+MAX_QUEUED_USER_PROMPTS = 100
 
 
 logger = get_logger(__name__)
 
 _T = TypeVar("_T")
 _GIT_INIT_LOCK = threading.Lock()
+
+
+def should_queue_user_prompt(message: Message) -> bool:
+    return message.role == "user" and user_prompt_queue_enabled()
 
 
 def _without_skill_bodies(
@@ -326,6 +338,10 @@ class EventService:
     _run_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _gateway_run_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _active_gateway_runs: int = field(default=0, init=False)
+    _user_prompt_queue: UserPromptQueue = field(
+        default_factory=UserPromptQueue, init=False
+    )
+    _user_prompt_worker: asyncio.Task[None] | None = field(default=None, init=False)
     _callback_wrapper: AsyncCallbackWrapper | None = field(default=None, init=False)
     _lease: ConversationLease | None = field(default=None, init=False)
     _lease_generation: int | None = field(default=None, init=False)
@@ -1003,6 +1019,137 @@ class EventService:
             return None
         return await RunSlot.acquire(self._run_semaphore)
 
+    def enqueue_user_prompt(self, message: Message) -> None:
+        """Accept a prompt without appending it to the current turn."""
+        if not self._conversation or self._closing:
+            raise ServiceInactive()
+        prompts = self._user_prompt_queue.prompts
+        if len(prompts) >= MAX_QUEUED_USER_PROMPTS:
+            raise ConversationRunLimitExceeded(
+                f"Queue limit: {MAX_QUEUED_USER_PROMPTS} prompts per conversation."
+            )
+        starts_new_turn = not prompts and self._run_task is None
+        self._save_user_prompt_queue(
+            self._user_prompt_queue.model_copy(
+                update={"prompts": (*prompts, QueuedUserPrompt(message=message))}
+            )
+        )
+        self._start_user_prompt_worker(starts_new_turn=starts_new_turn)
+
+    def _save_user_prompt_queue(self, queue: UserPromptQueue) -> None:
+        with self._write_guard():
+            atomic_write_text(
+                self.conversation_dir / USER_PROMPT_QUEUE_FILE,
+                queue.model_dump_json(),
+            )
+        self._user_prompt_queue = queue
+
+    def _resume_user_prompt_queue_on_start(self, resume: bool) -> None:
+        if (
+            self._user_prompt_queue.prompts
+            and self._user_prompt_queue.resume_interrupted_turn != resume
+        ):
+            self._save_user_prompt_queue(
+                self._user_prompt_queue.model_copy(
+                    update={"resume_interrupted_turn": resume}
+                )
+            )
+
+    def _remove_completed_user_prompt(self) -> None:
+        self._save_user_prompt_queue(
+            UserPromptQueue(prompts=self._user_prompt_queue.prompts[1:])
+        )
+
+    def _queued_prompt_delivery(self, event_id: EventID) -> tuple[bool, bool]:
+        """Look up the journaled message and whether its turn finished."""
+        assert self._conversation is not None
+        with self._conversation._state as state:
+            if event_id not in state.events:
+                return False, False
+            index = state.events.get_index(event_id)
+            finished = any(
+                isinstance(event, ConversationStateUpdateEvent)
+                and event.key == "execution_status"
+                and event.value == ConversationExecutionStatus.FINISHED
+                for event in state.events[index + 1 :]
+            )
+            return True, finished
+
+    def restore_user_prompt_queue(self) -> None:
+        """Start recovery once the conversation and its subscribers are ready."""
+        if user_prompt_queue_enabled():
+            self._start_user_prompt_worker()
+
+    def _start_user_prompt_worker(self, *, starts_new_turn: bool = False) -> None:
+        if self._closing or not self._user_prompt_queue.prompts:
+            return
+        if self._user_prompt_worker is not None and not self._user_prompt_worker.done():
+            return
+        self._user_prompt_worker = asyncio.create_task(
+            self._drain_user_prompts(starts_new_turn=starts_new_turn)
+        )
+
+    async def _drain_user_prompts(self, *, starts_new_turn: bool) -> None:
+        while self._user_prompt_queue.prompts and not self._closing:
+            generation = self._explicit_interrupt_generation
+            status = await self.wait_for_run_completion()
+            prompt = self._user_prompt_queue.prompts[0]
+            delivered, finished = await self.run_state_op(
+                self._queued_prompt_delivery, prompt.event_id
+            )
+            if finished:
+                self._remove_completed_user_prompt()
+                continue
+            resuming = self._user_prompt_queue.resume_interrupted_turn
+            if status not in (
+                ConversationExecutionStatus.IDLE,
+                ConversationExecutionStatus.FINISHED,
+            ) and not (
+                (starts_new_turn or resuming)
+                and status
+                in (
+                    ConversationExecutionStatus.PAUSED,
+                    ConversationExecutionStatus.ERROR,
+                    ConversationExecutionStatus.STUCK,
+                )
+            ):
+                return
+            starts_new_turn = False
+            if self._closing or self._explicit_interrupt_generation != generation:
+                return
+            try:
+                if delivered or resuming:
+                    await self.run(
+                        acp_internal_rerun_generation=generation,
+                        wait_for_capacity=True,
+                    )
+                else:
+                    await self.send_message(
+                        prompt.message,
+                        run=True,
+                        wait_for_capacity=True,
+                        event_id=prompt.event_id,
+                    )
+                status = await self.wait_for_run_completion()
+                if status != ConversationExecutionStatus.FINISHED:
+                    if not self._closing:
+                        self._resume_user_prompt_queue_on_start(False)
+                    return
+                if resuming and not delivered:
+                    # The interrupted turn started before the first queued item.
+                    self._resume_user_prompt_queue_on_start(False)
+                else:
+                    self._remove_completed_user_prompt()
+            except Exception as exc:
+                # A send can fail after appending the message to the transcript.
+                # Retrying automatically would risk starting it twice.
+                logger.error(
+                    "Queued user prompt failed in conversation %s", self.stored.id
+                )
+                if not self._closing:
+                    await self.run_state_op(self._publish_error_event_sync, exc)
+                return
+
     async def send_message(
         self,
         message: Message,
@@ -1012,6 +1159,8 @@ class EventService:
         run_slot: RunSlot | None = None,
         sender: str | None = None,
         keep_goal_loop: bool = False,
+        wait_for_capacity: bool = False,
+        event_id: EventID | None = None,
     ):
         """Append a message and, with ``run``, start a run to handle it.
 
@@ -1030,11 +1179,11 @@ class EventService:
         explicit_interrupt_generation = self._explicit_interrupt_generation
         if _from_goal_loop and sender is None:
             sender = GOAL_LOOP_SENDER
-        send_message = (
-            partial(self._conversation.send_message, sender=sender)
-            if sender is not None
-            else self._conversation.send_message
-        )
+        send_message = self._conversation.send_message
+        if event_id is not None:
+            send_message = partial(send_message, event_id=event_id)
+        if sender is not None:
+            send_message = partial(send_message, sender=sender)
         await self.run_state_op(send_message, message)
         if run:
             if self._explicit_interrupt_generation != explicit_interrupt_generation:
@@ -1062,6 +1211,7 @@ class EventService:
                     await self.run(
                         acp_internal_rerun_generation=explicit_interrupt_generation,
                         run_slot=run_slot,
+                        wait_for_capacity=wait_for_capacity,
                     )
                     self._acp_internal_rerun_requested = False
                 except ConversationAlreadyRunning:
@@ -1086,6 +1236,7 @@ class EventService:
                     await self.run(
                         acp_internal_rerun_generation=explicit_interrupt_generation,
                         run_slot=run_slot,
+                        wait_for_capacity=wait_for_capacity,
                     )
                     self._acp_internal_rerun_requested = False
                 except ConversationRunLimitExceeded as exc:
@@ -1447,6 +1598,8 @@ class EventService:
             )
             lease_claim = self._lease.claim()
             self._lease_generation = lease_claim.generation
+        if user_prompt_queue_enabled():
+            self._user_prompt_queue = UserPromptQueue.load(self.conversation_dir)
         await self._scrub_persisted_credentials()
         workspace = self.stored.workspace
         assert isinstance(workspace, LocalWorkspace)
@@ -1623,6 +1776,11 @@ class EventService:
         # the pod during long conn.prompt() calls.
         self._setup_acp_activity_heartbeat(self._conversation.agent)
 
+        # Queue recovery is independent from stale-run recovery. Repair a
+        # queued prompt's durable HEAD first, then let the 1.67 crash recovery
+        # handle any interrupted tool call without changing the queue.
+        if self._user_prompt_queue.prompts:
+            await self.run_state_op(self._repair_queued_prompt_head)
         await self.run_state_op(self._recover_stale_running_status)
 
         # Likewise, no goal loop survives a reload: a last goal status that is
@@ -1694,6 +1852,28 @@ class EventService:
             state.transition(
                 ConversationExecutionStatus.ERROR, "stale running status on load"
             )
+
+    def _repair_queued_prompt_head(self) -> None:
+        """Recover a prompt appended just before the durable HEAD was saved."""
+        assert self._conversation is not None
+        event_id = self._user_prompt_queue.prompts[0].event_id
+        with self._conversation._state as state:
+            if event_id not in state.events:
+                return
+            event = state.events[state.events.get_index(event_id)]
+            head = state._resolve_active_leaf()
+            parent = ROOT_PARENT_ID if head is None and state.head_is_empty else head
+            if event.id != head and event.parent_id == parent:
+                state.leaf_event_id = event_id
+                state.head_is_empty = False
+                state.last_user_message_id = event_id
+                state.rebuild_view()
+                if state.execution_status == ConversationExecutionStatus.FINISHED:
+                    state.transition(
+                        ConversationExecutionStatus.IDLE,
+                        "recovered a queued prompt appended before HEAD was saved",
+                    )
+
 
     def _pin_run_session(self) -> None:
         """Keep the session permit alive across a run-free continuation.
@@ -2021,6 +2201,9 @@ class EventService:
             # Finally, release even if the task is cancelled before its
             # coroutine enters its own try/finally.
             self._run_task.add_done_callback(settle)
+            self._run_task.add_done_callback(
+                lambda _task: self._start_user_prompt_worker()
+            )
 
     # ``timeout`` bounds only the wait for the run task, not the status read
     # after it, which a caller-side ``asyncio.timeout`` would also cut off.
@@ -2450,6 +2633,7 @@ class EventService:
     async def pause(self):
         if self._conversation:
             self._explicit_interrupt_generation += 1
+            self._resume_user_prompt_queue_on_start(False)
             self._rerun_requested = False
             self._acp_internal_rerun_requested = False
             await self.run_state_op(self._conversation.pause)
@@ -2466,6 +2650,7 @@ class EventService:
         if self._conversation:
             if not internal_acp_rerun:
                 self._explicit_interrupt_generation += 1
+                self._resume_user_prompt_queue_on_start(False)
                 self._rerun_requested = False
                 self._acp_internal_rerun_requested = False
             self._conversation.interrupt()
@@ -2623,6 +2808,23 @@ class EventService:
             self._auto_title_task = None
         if self.bash_event_service is not None:
             await self.bash_event_service.close()
+        if (
+            self._user_prompt_queue.prompts
+            and self._run_task is not None
+            and not self._run_task.done()
+            and self._conversation is not None
+            and self._conversation.state.execution_status
+            in (ConversationExecutionStatus.IDLE, ConversationExecutionStatus.RUNNING)
+        ):
+            try:
+                self._resume_user_prompt_queue_on_start(True)
+            except (OSError, ConversationOwnershipLostError):
+                logger.exception("Could not persist interrupted prompt queue")
+        if self._user_prompt_worker is not None:
+            self._user_prompt_worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._user_prompt_worker
+            self._user_prompt_worker = None
         self._explicit_interrupt_generation += 1
         self._rerun_requested = False
         self._acp_internal_rerun_requested = False
@@ -2968,6 +3170,11 @@ class EventService:
             or goal_active
             or self._rerun_requested
             or self._acp_internal_rerun_requested
+            or self._user_prompt_queue.prompts
+            or (
+                self._user_prompt_worker is not None
+                and not self._user_prompt_worker.done()
+            )
             or self.has_external_subscribers()
             # Eviction closes the scoped bash service, which kills running
             # commands before their final output is written.

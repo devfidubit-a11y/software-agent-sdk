@@ -302,14 +302,7 @@ class HookEventProcessor:
                 TextContent(text=additional_context)
             ]
             # MessageEvent is frozen, so create a new one
-            event = MessageEvent(
-                source=event.source,
-                llm_message=event.llm_message,
-                llm_response_id=event.llm_response_id,
-                activated_skills=event.activated_skills,
-                extended_content=new_extended_content,
-                sender=event.sender,
-            )
+            event = event.model_copy(update={"extended_content": new_extended_content})
 
         return event
 
