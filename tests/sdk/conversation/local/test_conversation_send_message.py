@@ -22,6 +22,7 @@ from openhands.sdk.conversation.types import (
 )
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
 from openhands.sdk.event.llm_convertible import MessageEvent, SystemPromptEvent
+from openhands.sdk.hooks import HookConfig
 from openhands.sdk.llm import LLM, Message, TextContent
 from openhands.sdk.skills import KeywordTrigger, Skill
 
@@ -210,6 +211,39 @@ def test_acp_send_message_defers_initialization_until_run(tmp_path):
             conversation.state.execution_status == ConversationExecutionStatus.FINISHED
         )
         assert conversation.state.events[-1] == user_event
+
+
+def test_acp_first_message_applies_configured_prompt_hook(tmp_path):
+    hooks = HookConfig.from_dict(
+        {
+            "user_prompt_submit": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        {
+                            "command": "printf '%s' "
+                            """'{"additionalContext":"Remembered convention"}'"""
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    conversation = LocalConversation(
+        agent=ACPAgent(acp_command=["echo", "test"]),
+        workspace=str(tmp_path),
+        hook_config=hooks,
+    )
+
+    with patch.object(ACPAgent, "init_state", autospec=True) as init_state:
+        conversation.send_message("What was decided before?")
+
+    init_state.assert_not_called()
+    user_event = conversation.state.events[-1]
+    assert isinstance(user_event, MessageEvent)
+    assert [item.text for item in user_event.extended_content] == [
+        "Remembered convention"
+    ]
 
 
 @pytest.mark.asyncio

@@ -4,7 +4,28 @@ import json
 import tempfile
 from pathlib import Path
 
-from openhands.agent_server.hooks_service import load_hooks
+from openhands.agent_server.hooks_service import load_hooks, with_managed_hooks
+from openhands.sdk.hooks import HookConfig
+
+
+def test_managed_hooks_are_appended_without_mutating_saved_config(
+    tmp_path, monkeypatch
+):
+    user_hook = {"matcher": "*", "hooks": [{"command": "echo user"}]}
+    managed_hook = {"matcher": "*", "hooks": [{"command": "echo managed"}]}
+    saved = HookConfig.from_dict({"user_prompt_submit": [user_hook]})
+    path = tmp_path / "managed.json"
+    path.write_text(json.dumps({"user_prompt_submit": [managed_hook]}))
+    monkeypatch.setenv("OH_MANAGED_HOOKS_FILE", str(path))
+
+    configured = with_managed_hooks(saved)
+
+    assert configured is not None
+    assert [matcher.hooks[0].command for matcher in configured.user_prompt_submit] == [
+        "echo user",
+        "echo managed",
+    ]
+    assert len(saved.user_prompt_submit) == 1
 
 
 class TestLoadProjectHooks:

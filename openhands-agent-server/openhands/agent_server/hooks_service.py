@@ -9,6 +9,7 @@ Hook Sources:
 """
 
 from contextlib import suppress
+from os import getenv
 from pathlib import Path
 
 from openhands.sdk.hooks import HookConfig
@@ -52,6 +53,15 @@ def load_hooks(
 
     configs = [c for c in (_load_hooks_file(p) for p in paths) if c is not None]
     return HookConfig.merge(configs)
+
+
+def with_managed_hooks(hook_config: HookConfig | None) -> HookConfig | None:
+    """Append hooks configured by the server operator to new and resumed runs."""
+    managed_path = getenv("OH_MANAGED_HOOKS_FILE")
+    managed = _load_hooks_file(Path(managed_path)) if managed_path else None
+    if managed is None:
+        return hook_config
+    return HookConfig.merge([hook_config, managed]) if hook_config else managed
 
 
 def _same_file(a: Path, b: Path) -> bool:

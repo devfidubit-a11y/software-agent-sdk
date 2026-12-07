@@ -2519,6 +2519,10 @@ class LocalConversation(BaseConversation):
         with self._state:
             if event_id is not None and event_id in self._state.events:
                 return
+            if self._pending_hook_config is not None and not self._plugins_loaded:
+                # ACP starts its subprocess at run time, but configured prompt
+                # hooks must process the first message before it is persisted.
+                self._ensure_plugins_loaded()
             if self._state.execution_status in (
                 ConversationExecutionStatus.FINISHED,
                 ConversationExecutionStatus.STUCK,

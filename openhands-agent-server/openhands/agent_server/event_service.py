@@ -29,6 +29,7 @@ from openhands.agent_server.exceptions import (
     GoalAlreadyRunning,
     ServiceInactive,
 )
+from openhands.agent_server.hooks_service import with_managed_hooks
 from openhands.agent_server.managed_llm_key import register_managed_llm_key_refresh
 from openhands.agent_server.models import (
     ConfirmationResponseRequest,
@@ -1705,6 +1706,9 @@ class EventService:
         # Off-loop: resuming replays every persisted event on the active branch
         # (read + validate), which scales with conversation length and would
         # otherwise freeze the whole server while it runs.
+        hook_config = await asyncio.to_thread(
+            with_managed_hooks, self.stored.hook_config
+        )
         conversation = await asyncio.to_thread(
             LocalConversation,
             agent=agent,
@@ -1721,7 +1725,7 @@ class EventService:
             visualizer=None,
             secrets=self.stored.secrets,
             cipher=self.cipher,
-            hook_config=self.stored.hook_config,
+            hook_config=hook_config,
             tags=self.stored.tags,
             user_id=self.stored.user_id,
             observability_metadata=self.stored.observability_metadata,
