@@ -1024,6 +1024,45 @@ def test_add_model_router_route_extends_existing_router(tmp_path):
     assert conv.agent.llm.llms_for_routing["reviewer"].model == "reviewer-model"
 
 
+def test_add_model_router_route_resolves_provider_connection(tmp_path):
+    from openhands.sdk.llm.provider_connection_store import ProviderConnection
+
+    profile_store_dir = tmp_path / "profiles"
+    profile_store = LLMProfileStore(profile_store_dir)
+    provider_store = profile_store._provider_store
+    assert provider_store is not None
+    provider_store.create(
+        ProviderConnection(
+            id="conn1",
+            display_name="OpenRouter",
+            provider="openrouter",
+            api_key=SecretStr("sk-or-shared"),
+            base_url="https://openrouter.ai/api/v1",
+            created_at=1_000,
+            updated_at=1_000,
+        )
+    )
+    profile_store.save(
+        "reviewer",
+        LLM(
+            model="openrouter/moonshotai/kimi-k3.1-pro",
+            provider_connection_id="conn1",
+        ),
+    )
+    conv = LocalConversation(
+        agent=Agent(llm=_make_llm("plain-model", "default"), tools=[]),
+        workspace=tmp_path,
+        profile_store_dir=profile_store_dir,
+    )
+
+    conv.add_model_router_route("reviewer")
+    route = conv.agent.llm.llms_for_routing["reviewer"]
+
+    assert route.base_url == "https://openrouter.ai/api/v1"
+    assert isinstance(route.api_key, SecretStr)
+    assert route.api_key.get_secret_value() == "sk-or-shared"
+
+
 def test_add_model_router_route_rejects_duplicate_name(tmp_path):
     profile_store_dir = tmp_path / "profiles"
     LLMProfileStore(profile_store_dir).save("other", LLM(model="other-model"))

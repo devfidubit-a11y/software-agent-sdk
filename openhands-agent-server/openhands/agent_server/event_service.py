@@ -41,6 +41,8 @@ from openhands.agent_server.server_details_router import update_last_execution_t
 from openhands.agent_server.title_executor import TitleExecutor
 from openhands.agent_server.user_prompt_queue import (
     USER_PROMPT_QUEUE_FILE,
+    PendingUserPrompt,
+    PromptQueueEdit,
     QueuedUserPrompt,
     UserPromptQueue,
     user_prompt_queue_enabled,
@@ -95,6 +97,7 @@ from openhands.sdk.credential import (
     HttpVersionedCredentialBinding,
     VersionedCredentialBinding,
 )
+from openhands.sdk.errors import Conflict
 from openhands.sdk.event import (
     ActionEvent,
     AgentErrorEvent,
@@ -342,6 +345,7 @@ class EventService:
         default_factory=UserPromptQueue, init=False
     )
     _user_prompt_worker: asyncio.Task[None] | None = field(default=None, init=False)
+    _active_user_prompt_id: EventID | None = field(default=None, init=False)
     _callback_wrapper: AsyncCallbackWrapper | None = field(default=None, init=False)
     _lease: ConversationLease | None = field(default=None, init=False)
     _lease_generation: int | None = field(default=None, init=False)
@@ -1043,6 +1047,39 @@ class EventService:
                 queue.model_dump_json(),
             )
         self._user_prompt_queue = queue
+
+    def pending_user_prompts(self) -> list[PendingUserPrompt]:
+        return self._user_prompt_queue.pending(self._active_user_prompt_id)
+
+    def edit_user_prompt_queue(self, edit: PromptQueueEdit) -> None:
+        if self._closing:
+            raise ServiceInactive()
+        prompts = list(self._user_prompt_queue.prompts)
+        for index, prompt in enumerate(prompts):
+            if (
+                prompt.event_id == edit.id
+                and prompt.event_id != self._active_user_prompt_id
+            ):
+                break
+        else:
+            raise Conflict("The prompt is no longer waiting.")
+        if edit.action == "remove":
+            prompts.pop(index)
+        else:
+            neighbor = index + (-1 if edit.action == "earlier" else 1)
+            if (
+                not 0 <= neighbor < len(prompts)
+                or prompts[neighbor].event_id == self._active_user_prompt_id
+            ):
+                raise Conflict("The prompt cannot move in that direction.")
+            prompts[index], prompts[neighbor] = prompts[neighbor], prompts[index]
+        self._save_user_prompt_queue(
+            UserPromptQueue(
+                prompts=tuple(prompts),
+                resume_interrupted_turn=bool(prompts)
+                and self._user_prompt_queue.resume_interrupted_turn,
+            )
+        )
 
     def _resume_user_prompt_queue_on_start(self, resume: bool) -> None:
         if (
@@ -1873,7 +1910,6 @@ class EventService:
                         ConversationExecutionStatus.IDLE,
                         "recovered a queued prompt appended before HEAD was saved",
                     )
-
 
     def _pin_run_session(self) -> None:
         """Keep the session permit alive across a run-free continuation.

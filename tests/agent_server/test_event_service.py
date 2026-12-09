@@ -46,6 +46,8 @@ from openhands.agent_server.session_socket import _deliver
 from openhands.agent_server.title_executor import TitleExecutor
 from openhands.agent_server.user_prompt_queue import (
     USER_PROMPT_QUEUE_FILE,
+    PromptQueueEdit,
+    QueuedUserPrompt,
     UserPromptQueue,
 )
 from openhands.sdk import LLM, Agent, AgentBase, Conversation, Message
@@ -66,7 +68,7 @@ from openhands.sdk.conversation.state import (
     ConversationState,
 )
 from openhands.sdk.credential import CredentialSyncError
-from openhands.sdk.errors import DomainError
+from openhands.sdk.errors import Conflict, DomainError
 from openhands.sdk.event import AgentErrorEvent, Event
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.event.conversation_state import ConversationStateUpdateEvent
@@ -188,6 +190,80 @@ async def test_user_prompt_queue_runs_each_message_after_the_previous_turn(
     await asyncio.wait_for(third_started.wait(), timeout=1)
     await event_service._user_prompt_worker
     assert messages == ["second", "third"]
+
+
+def test_pending_user_prompts_reads_the_persisted_journal(event_service, tmp_path):
+    event_service.conversations_dir = tmp_path
+    event_service.conversation_dir.mkdir()
+    event_service._user_prompt_queue = UserPromptQueue(
+        prompts=(
+            QueuedUserPrompt(
+                message=Message(role="user", content=[TextContent(text="first")])
+            ),
+            QueuedUserPrompt(
+                message=Message(role="user", content=[TextContent(text="second")])
+            ),
+        ),
+        resume_interrupted_turn=False,
+    )
+
+    pending = event_service.pending_user_prompts()
+
+    assert [prompt.text for prompt in pending] == ["first", "second"]
+    assert event_service._active_user_prompt_id is None
+
+
+def test_edit_user_prompt_queue_reorders_and_removes_waiting_prompts(
+    event_service, tmp_path
+):
+    event_service.conversations_dir = tmp_path
+    event_service.conversation_dir.mkdir()
+    first = QueuedUserPrompt(
+        message=Message(role="user", content=[TextContent(text="first")])
+    )
+    second = QueuedUserPrompt(
+        message=Message(role="user", content=[TextContent(text="second")])
+    )
+    event_service._user_prompt_queue = UserPromptQueue(
+        prompts=(first, second),
+        resume_interrupted_turn=False,
+    )
+
+    event_service.edit_user_prompt_queue(
+        PromptQueueEdit(id=second.event_id, action="earlier")
+    )
+    event_service.edit_user_prompt_queue(
+        PromptQueueEdit(id=first.event_id, action="remove")
+    )
+
+    assert list(event_service._user_prompt_queue.prompts) == [second]
+    assert UserPromptQueue.load(event_service.conversation_dir) == (
+        event_service._user_prompt_queue
+    )
+
+
+def test_edit_user_prompt_queue_rejects_unknown_and_active_prompts(
+    event_service, tmp_path
+):
+    event_service.conversations_dir = tmp_path
+    event_service.conversation_dir.mkdir()
+    active = QueuedUserPrompt(
+        message=Message(role="user", content=[TextContent(text="active")])
+    )
+    event_service._user_prompt_queue = UserPromptQueue(
+        prompts=(active,),
+        resume_interrupted_turn=False,
+    )
+    event_service._active_user_prompt_id = active.event_id
+
+    with pytest.raises(Conflict, match="no longer waiting"):
+        event_service.edit_user_prompt_queue(
+            PromptQueueEdit(id=active.event_id, action="remove")
+        )
+    with pytest.raises(Conflict, match="no longer waiting"):
+        event_service.edit_user_prompt_queue(
+            PromptQueueEdit(id="unknown", action="remove")
+        )
 
 
 @pytest.mark.asyncio

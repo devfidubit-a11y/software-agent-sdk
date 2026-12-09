@@ -2,11 +2,12 @@
 
 import os
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from openhands.sdk import Message
+from openhands.sdk import Message, TextContent
 from openhands.sdk.event.types import EventID
 
 
@@ -24,11 +25,37 @@ class QueuedUserPrompt(BaseModel):
     event_id: EventID = Field(default_factory=lambda: str(uuid4()))
 
 
+class PendingUserPrompt(BaseModel):
+    id: EventID
+    text: str
+
+
+class PromptQueueEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: EventID
+    action: Literal["earlier", "later", "remove"]
+
+
 class UserPromptQueue(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     prompts: tuple[QueuedUserPrompt, ...] = ()
     resume_interrupted_turn: bool = False
+
+    def pending(self, active: EventID | None = None) -> list[PendingUserPrompt]:
+        return [
+            PendingUserPrompt(
+                id=prompt.event_id,
+                text="\n".join(
+                    item.text
+                    for item in prompt.message.content
+                    if isinstance(item, TextContent)
+                )[:2000],
+            )
+            for prompt in self.prompts
+            if prompt.event_id != active
+        ]
 
     @classmethod
     def load(cls, directory: Path) -> "UserPromptQueue":
