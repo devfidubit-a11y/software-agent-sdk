@@ -1024,6 +1024,66 @@ def test_add_model_router_route_extends_existing_router(tmp_path):
     assert conv.agent.llm.llms_for_routing["reviewer"].model == "reviewer-model"
 
 
+def test_resumed_router_resolves_route_provider_connection(tmp_path):
+    from openhands.sdk.llm.provider_connection_store import ProviderConnection
+    from openhands.sdk.utils.cipher import Cipher
+
+    cipher = Cipher("router-resume-key")
+    profile_store_dir = tmp_path / "profiles"
+    profile_store = LLMProfileStore(profile_store_dir)
+    provider_store = profile_store._provider_store
+    assert provider_store is not None
+    provider_store.create(
+        ProviderConnection(
+            id="conn1",
+            display_name="OpenRouter",
+            provider="openrouter",
+            api_key=SecretStr("sk-or-resumed"),
+            base_url="https://openrouter.ai/api/v1",
+            created_at=1_000,
+            updated_at=1_000,
+        ),
+        cipher=cipher,
+    )
+    profile_store.save(
+        "reviewer",
+        LLM(
+            model="openrouter/deepseek/deepseek-v4.1-flash-1017",
+            provider_connection_id="conn1",
+        ),
+    )
+    persistence_dir = tmp_path / "conversations"
+    conversation = LocalConversation(
+        agent=Agent(llm=_make_llm("plain-model", "default"), tools=[]),
+        workspace=tmp_path,
+        persistence_dir=persistence_dir,
+        profile_store_dir=profile_store_dir,
+        cipher=cipher,
+    )
+    conversation.add_model_router_route("reviewer")
+    conversation_id = conversation.state.id
+    conversation.close()
+
+    base_state_path = persistence_dir / conversation_id.hex / BASE_STATE
+    persisted = json.loads(base_state_path.read_text())
+    persisted["agent"]["llm"]["llms_for_routing"]["reviewer"]["api_key"] = None
+    base_state_path.write_text(json.dumps(persisted))
+
+    resumed = LocalConversation(
+        agent=None,
+        workspace=tmp_path,
+        persistence_dir=persistence_dir,
+        conversation_id=conversation_id,
+        profile_store_dir=profile_store_dir,
+        cipher=cipher,
+    )
+    route = resumed.agent.llm.llms_for_routing["reviewer"]
+
+    assert isinstance(route.api_key, SecretStr)
+    assert route.api_key.get_secret_value() == "sk-or-resumed"
+    assert route.base_url == "https://openrouter.ai/api/v1"
+
+
 def test_add_model_router_route_resolves_provider_connection(tmp_path):
     from openhands.sdk.llm.provider_connection_store import ProviderConnection
 

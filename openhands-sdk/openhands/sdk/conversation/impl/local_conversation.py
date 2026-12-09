@@ -488,6 +488,7 @@ class LocalConversation(BaseConversation):
         ws_path = Path(self.workspace.working_dir)
         if not ws_path.exists():
             ws_path.mkdir(parents=True, exist_ok=True)
+        resumed_from_state = agent is None
         self._state = ConversationState.create(
             id=desired_id,
             agent=agent,
@@ -657,6 +658,15 @@ class LocalConversation(BaseConversation):
         # This ensures plugins are loaded before agent initialization
         self._profile_store = LLMProfileStore(profile_store_dir)
         self._cipher = cipher
+        if resumed_from_state:
+            # Router routes are copied into the persisted agent. A route loaded
+            # without the cipher context can retain its connection id but lose
+            # the credential, so resolve those connections before the first run.
+            resolved_agent = self._resolve_router_provider_connections(
+                self.agent, cipher=cipher
+            )
+            self.agent = resolved_agent
+            self._state.agent = resolved_agent
 
         # Seed agent_context.secrets into the registry for every agent (regular
         # and ACP), covering callers that skip create_request() — canvas /
@@ -699,6 +709,20 @@ class LocalConversation(BaseConversation):
             parent_span_context=observability_parent_span_context,
         )
         self.delete_on_close = delete_on_close
+
+    def _resolve_router_provider_connections(
+        self, agent: AgentBase, *, cipher: Cipher | None = None
+    ) -> AgentBase:
+        llm = agent.llm
+        if not isinstance(llm, RouterLLM):
+            return agent
+        resolved = {
+            name: self._profile_store.resolve_provider_connection(route, cipher=cipher)
+            for name, route in llm.llms_for_routing.items()
+        }
+        return agent.model_copy(
+            update={"llm": llm.model_copy(update={"llms_for_routing": resolved})}
+        )
 
     def _project_native_tool_outcome(self, event: Event) -> Event:
         if (
