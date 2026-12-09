@@ -192,6 +192,34 @@ async def test_user_prompt_queue_runs_each_message_after_the_previous_turn(
     assert messages == ["second", "third"]
 
 
+@pytest.mark.asyncio
+async def test_enqueue_user_prompt_retries_once_with_an_explicit_new_turn(
+    event_service, tmp_path, monkeypatch
+):
+    event_service._conversation = MagicMock()
+    event_service._closing = False
+    event_service.conversations_dir = tmp_path
+    event_service.conversation_dir.mkdir()
+    starts_new_turn_started_worker = []
+    worker_calls = 0
+
+    async def drain(*, starts_new_turn):
+        nonlocal worker_calls
+        worker_calls += 1
+        starts_new_turn_started_worker.append(starts_new_turn)
+
+    monkeypatch.setattr(event_service, "_drain_user_prompts", drain)
+
+    event_service.enqueue_user_prompt(
+        Message(role="user", content=[TextContent(text="continue")])
+    )
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+    assert worker_calls == 2
+    assert starts_new_turn_started_worker == [False, True]
+
+
 def test_pending_user_prompts_reads_the_persisted_journal(event_service, tmp_path):
     event_service.conversations_dir = tmp_path
     event_service.conversation_dir.mkdir()

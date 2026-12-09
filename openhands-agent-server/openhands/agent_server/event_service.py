@@ -1024,7 +1024,12 @@ class EventService:
         return await RunSlot.acquire(self._run_semaphore)
 
     def enqueue_user_prompt(self, message: Message) -> None:
-        """Accept a prompt without appending it to the current turn."""
+        """Accept a prompt without appending it to the current turn.
+
+        A user confirming a prompt explicitly asks for the next turn, including
+        after a run ended in ERROR. ``resume_interrupted_turn`` remains the
+        restart-recovery marker and is not changed here.
+        """
         if not self._conversation or self._closing:
             raise ServiceInactive()
         prompts = self._user_prompt_queue.prompts
@@ -1038,7 +1043,9 @@ class EventService:
                 update={"prompts": (*prompts, QueuedUserPrompt(message=message))}
             )
         )
-        self._start_user_prompt_worker(starts_new_turn=starts_new_turn)
+        self._start_user_prompt_worker(starts_new_turn=False)
+        if starts_new_turn and self._user_prompt_worker is not None:
+            self._restart_queued_prompt_worker_once_settled()
 
     def _save_user_prompt_queue(self, queue: UserPromptQueue) -> None:
         with self._write_guard():
@@ -1125,6 +1132,16 @@ class EventService:
         self._user_prompt_worker = asyncio.create_task(
             self._drain_user_prompts(starts_new_turn=starts_new_turn)
         )
+
+    def _restart_queued_prompt_worker_once_settled(self) -> None:
+        worker = self._user_prompt_worker
+        assert worker is not None
+
+        def restart(_task: asyncio.Task[None]) -> None:
+            if not self._closing and self._user_prompt_queue.prompts:
+                self._start_user_prompt_worker(starts_new_turn=True)
+
+        worker.add_done_callback(restart)
 
     async def _drain_user_prompts(self, *, starts_new_turn: bool) -> None:
         while self._user_prompt_queue.prompts and not self._closing:
