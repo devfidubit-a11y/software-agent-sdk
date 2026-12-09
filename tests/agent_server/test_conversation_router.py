@@ -33,6 +33,7 @@ from openhands.agent_server.models import (
     StartConversationRequest,
 )
 from openhands.agent_server.project_service import ProjectService
+from openhands.agent_server.user_prompt_queue import PendingUserPrompt
 from openhands.agent_server.utils import utc_now
 from openhands.sdk import LLM, Agent, TextContent, Tool
 from openhands.sdk.agent.acp_agent import ACPAgent
@@ -389,6 +390,75 @@ def test_get_conversation_success(
         mock_conversation_service.get_conversation.assert_called_once_with(
             sample_conversation_id
         )
+    finally:
+        client.app.dependency_overrides.clear()
+
+
+def test_get_conversation_includes_pending_prompt_queue(
+    client,
+    mock_conversation_service,
+    sample_conversation_info,
+    sample_conversation_id,
+    monkeypatch,
+):
+    monkeypatch.setenv("OH_USER_PROMPT_QUEUE", "true")
+    mock_conversation_service.get_conversation.return_value = sample_conversation_info
+    mock_conversation_service.pending_user_prompts.return_value = [
+        PendingUserPrompt(id="evt-queued-1", text="first queued prompt"),
+        PendingUserPrompt(id="evt-queued-2", text="second queued prompt"),
+    ]
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+
+    try:
+        response = client.get(f"/api/conversations/{sample_conversation_id}")
+
+        assert response.status_code == 200
+        assert response.json()["pending_user_prompts"] == [
+            {"id": "evt-queued-1", "text": "first queued prompt"},
+            {"id": "evt-queued-2", "text": "second queued prompt"},
+        ]
+        mock_conversation_service.get_conversation.assert_called_once_with(
+            sample_conversation_id
+        )
+        mock_conversation_service.pending_user_prompts.assert_awaited_once_with(
+            sample_conversation_id
+        )
+    finally:
+        client.app.dependency_overrides.clear()
+
+
+def test_update_conversation_prompt_queue_is_a_separate_atomic_edit(
+    client,
+    mock_conversation_service,
+    mock_event_service,
+    sample_conversation_id,
+    monkeypatch,
+):
+    monkeypatch.setenv("OH_USER_PROMPT_QUEUE", "true")
+    mock_conversation_service.get_event_service.return_value = mock_event_service
+    mock_event_service.edit_user_prompt_queue = MagicMock()
+    client.app.dependency_overrides[get_conversation_service] = lambda: (
+        mock_conversation_service
+    )
+
+    try:
+        response = client.patch(
+            f"/api/conversations/{sample_conversation_id}",
+            json={
+                "prompt_queue_edit": {
+                    "id": "evt-queued-1",
+                    "action": "remove",
+                }
+            },
+        )
+
+        assert response.status_code == 200
+        edit = mock_event_service.edit_user_prompt_queue.call_args.args[0]
+        assert edit.id == "evt-queued-1"
+        assert edit.action == "remove"
+        mock_conversation_service.projects.update_conversation_from_client.assert_not_called()
     finally:
         client.app.dependency_overrides.clear()
 

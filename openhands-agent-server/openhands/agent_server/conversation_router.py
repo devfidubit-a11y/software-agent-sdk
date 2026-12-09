@@ -61,6 +61,7 @@ from openhands.agent_server.models import (
     trim_conversation_response_skills,
 )
 from openhands.agent_server.persistence import run_store
+from openhands.agent_server.user_prompt_queue import user_prompt_queue_enabled
 from openhands.sdk import LLM
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.conversation.types import (
@@ -260,6 +261,14 @@ async def get_conversation(
         raise NotFound()
     if not include_skills:
         conversation = trim_conversation_response_skills(conversation)
+    if user_prompt_queue_enabled():
+        conversation = conversation.model_copy(
+            update={
+                "pending_user_prompts": await conversation_service.pending_user_prompts(
+                    conversation_id
+                )
+            }
+        )
     return _with_runtime_info(registry, conversation)
 
 
@@ -915,6 +924,16 @@ async def update_conversation(
     Tags that would make a conversation a member answer 422: only a project's
     coordinator starts its conversations.
     """
+    if request.prompt_queue_edit is not None:
+        if request.model_fields_set != {"prompt_queue_edit"}:
+            raise Invalid("Update the prompt queue separately from metadata.")
+        if not user_prompt_queue_enabled():
+            raise Conflict("The prompt queue is disabled.")
+        service = await conversation_service.get_event_service(conversation_id)
+        if service is None:
+            raise NotFound()
+        service.edit_user_prompt_queue(request.prompt_queue_edit)
+        return Success()
     updated = await conversation_service.projects.update_conversation_from_client(
         conversation_id, request
     )

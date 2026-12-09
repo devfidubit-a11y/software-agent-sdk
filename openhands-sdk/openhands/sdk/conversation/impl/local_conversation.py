@@ -2260,6 +2260,13 @@ class LocalConversation(BaseConversation):
             llm = self.llm_registry.get(usage_id)
         except KeyError:
             loaded = self._profile_store.load(profile_name, cipher=self._cipher)
+            # A profile may reference a shared provider connection. Resolve it
+            # at route installation too, not only when the profile is switched
+            # in as the whole agent LLM. Otherwise the cached route contains a
+            # keyless config and OpenRouter rejects every request.
+            loaded = self._profile_store.resolve_provider_connection(
+                loaded, cipher=self._cipher
+            )
             llm = loaded.model_copy(update={"usage_id": usage_id})
         return self._add_model_router_route_llm(
             resolved_route_name,
