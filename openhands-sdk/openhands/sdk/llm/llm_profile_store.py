@@ -432,7 +432,15 @@ class LLMProfileStore:
             from pydantic import SecretStr
 
             updates["api_key"] = SecretStr(api_key)
-        return llm.model_copy(update=updates)
+        resolved = llm.model_copy(update=updates)
+        routes = getattr(llm, "llms_for_routing", None)
+        if isinstance(routes, dict):
+            resolved_routes = {
+                name: self.resolve_provider_connection(route, cipher=cipher)
+                for name, route in routes.items()
+            }
+            resolved = resolved.model_copy(update={"llms_for_routing": resolved_routes})
+        return resolved
 
     def delete(self, name: str) -> None:
         """Delete an existing profile.
