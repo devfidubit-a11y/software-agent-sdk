@@ -19,7 +19,7 @@ from openhands.sdk.conversation.impl.local_conversation import (
     ASK_AGENT_LLM_USAGE_ID,
     LocalConversation,
 )
-from openhands.sdk.llm import LLM, Message, TextContent
+from openhands.sdk.llm import LLM, Message, RouterLLM, TextContent
 
 
 PROMPT_TOKENS = 100
@@ -144,6 +144,29 @@ def test_condenser_usage_is_counted_after_switch_llm(tmp_path):
     )
 
     assert _prompt_tokens(conversation, "condenser") == PROMPT_TOKENS
+
+
+def test_switch_from_router_moves_the_condenser_to_the_concrete_llm(tmp_path):
+    router = RouterLLM(
+        llms_for_routing={"default": _llm("routed-model")},
+        usage_id="default",
+    )
+    condenser = LLMSummarizingCondenser(
+        llm=router.model_copy(update={"usage_id": "condenser"}), max_size=80
+    )
+    conversation = LocalConversation(
+        agent=Agent(llm=router, tools=[], condenser=condenser),
+        workspace=tmp_path / "router",
+        visualizer=None,
+    )
+    switched = _llm("deepseek/deepseek-v4.1-flash-1017")
+
+    conversation.switch_llm(switched)
+
+    updated = conversation.agent.condenser
+    assert isinstance(updated, LLMSummarizingCondenser)
+    assert updated.llm.model == "deepseek/deepseek-v4.1-flash-1017"
+    assert updated.llm.usage_id == "condenser"
 
 
 def test_ask_agent_usage_is_counted_after_every_switch(tmp_path):

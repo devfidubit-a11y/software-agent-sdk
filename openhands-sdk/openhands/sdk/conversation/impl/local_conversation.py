@@ -2226,7 +2226,16 @@ class LocalConversation(BaseConversation):
             context=client_context("plaintext"),
             exclude={"usage_id"},
         )
-        if condenser_config != current_config:
+        # A condenser that mirrored the previous agent LLM must follow the new
+        # one. RouterLLMs also count here: their serialized ``model`` is the
+        # router sentinel rather than the active route's concrete provider, so
+        # comparing the full config would strand the condenser on a model that
+        # litellm cannot call after switching out of the router.
+        same_source = (
+            isinstance(current_llm, RouterLLM)
+            or condenser_config == current_config
+        )
+        if not same_source:
             return condenser
 
         condenser_llm = new_llm.model_copy(
